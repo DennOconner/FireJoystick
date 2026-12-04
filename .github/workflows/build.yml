@@ -7,23 +7,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Cek isi repo
-        run: ls -R jni
       - name: Ambil header AML
         run: |
           git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git aml_src
           mkdir -p aml_include
           cp -r aml_src/mod aml_include/mod
-      - name: Build (ndk-build)
+      - name: Build 4 tahap
         run: |
-          $ANDROID_NDK_HOME/ndk-build \
-            NDK_PROJECT_PATH=. \
-            APP_BUILD_SCRIPT=jni/Android.mk \
-            APP_ABI=armeabi-v7a \
-            APP_PLATFORM=android-21 \
-            APP_STL=c++_static \
-            -j4
+          mkdir -p out
+          for s in 0 1 2 3; do
+            rm -rf obj libs
+            $ANDROID_NDK_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk APP_ABI=armeabi-v7a APP_PLATFORM=android-21 APP_STL=c++_static FJ_STAGE=$s -j4
+            cp libs/armeabi-v7a/libFireJoystick_s$s.so out/
+          done
+          ls -l out
       - uses: actions/upload-artifact@v4
         with:
-          name: libFireJoystick
-          path: libs/armeabi-v7a/libFireJoystick.so
+          name: FireJoystick-stages
+          path: out/
