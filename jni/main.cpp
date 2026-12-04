@@ -3,6 +3,7 @@
 // -> kamera/aim ikut bergerak. Nonaktif jika senjata aktif = melee.
 #include <mod/amlmod.h>
 #include <mod/logger.h>
+#include <mod/config.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -113,8 +114,8 @@ extern "C" void OnModLoad()
     FindPlayerPed = (FindPlayerPed_t)aml->GetSym(hGTASA, "_Z13FindPlayerPedi");
     CPad_GetPad   = (GetPad_t)aml->GetSym(hGTASA, "_ZN4CPad6GetPadEi");
 
-    void* touch = aml->GetSym(hGTASA, "_Z14AND_TouchEventiiii");   // simbol ADA di libGTASA.so kamu
-    void* upd   = aml->GetSym(hGTASA, "_ZN4CPad10UpdatePadsEv");
+    void* touch = (void*)aml->GetSym(hGTASA, "_Z14AND_TouchEventiiii");   // simbol ADA di libGTASA.so kamu
+    void* upd   = (void*)aml->GetSym(hGTASA, "_ZN4CPad10UpdatePadsEv");
 
     if (!touch || !upd || !FindPlayerPed || !CPad_GetPad)
     {
