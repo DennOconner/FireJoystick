@@ -13,9 +13,8 @@ jobs:
           mkdir -p aml_include
           cp -r aml_src/mod aml_include/mod
       - name: Build (ndk-build)
-        run: ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk -j4
+        run: $ANDROID_NDK_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk -j4
       - uses: actions/upload-artifact@v4
         with:
           name: libFireJoystick
           path: libs/armeabi-v7a/libFireJoystick.so
-          
