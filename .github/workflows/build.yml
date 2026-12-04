@@ -1,0 +1,21 @@
+name: Build AML mod
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ambil header AML
+        run: |
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git aml_src
+          mkdir -p aml_include
+          cp -r aml_src/mod aml_include/mod
+      - name: Build (ndk-build)
+        run: ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk -j4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libFireJoystick
+          path: libs/armeabi-v7a/libFireJoystick.so
+          
