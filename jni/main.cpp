@@ -7,6 +7,10 @@
 #include <math.h>
 #include <stdint.h>
 
+#ifndef FJ_STAGE
+#define FJ_STAGE 3
+#endif
+
 MYMODCFG(net.user.firejoystick, FireJoystick, 1.0, YourName)
 
 // ====================== KONFIGURASI (sesuaikan!) ======================
@@ -114,15 +118,24 @@ extern "C" void OnModLoad()
     FindPlayerPed = (FindPlayerPed_t)aml->GetSym(hGTASA, "_Z13FindPlayerPedi");
     CPad_GetPad   = (GetPad_t)aml->GetSym(hGTASA, "_ZN4CPad6GetPadEi");
 
-    void* touch = (void*)aml->GetSym(hGTASA, "_Z14AND_TouchEventiiii");   // simbol ADA di libGTASA.so kamu
+    void* touch = (void*)aml->GetSym(hGTASA, "_Z14AND_TouchEventiiii");
     void* upd   = (void*)aml->GetSym(hGTASA, "_ZN4CPad10UpdatePadsEv");
+
+    logger->Info("Stage=%d touch=%p upd=%p fpp=%p getpad=%p",
+                 FJ_STAGE, touch, upd, (void*)FindPlayerPed, (void*)CPad_GetPad);
 
     if (!touch || !upd || !FindPlayerPed || !CPad_GetPad)
     {
-        logger->Error("Simbol tidak lengkap, cek nama simbol/offset versi game kamu");
+        logger->Error("Simbol tidak lengkap");
         return;
     }
-    aml->Hook(touch, (void*)AND_TouchEvent_hook,  (void**)&AND_TouchEvent_orig);
-    aml->Hook(upd,   (void*)CPad_UpdatePads_hook, (void**)&CPad_UpdatePads_orig);
-    logger->Info("FireJoystick aktif");
+#if (FJ_STAGE & 1)
+    aml->Hook(touch, (void*)AND_TouchEvent_hook, (void**)&AND_TouchEvent_orig);
+    logger->Info("Hook touch terpasang");
+#endif
+#if (FJ_STAGE & 2)
+    aml->Hook(upd, (void*)CPad_UpdatePads_hook, (void**)&CPad_UpdatePads_orig);
+    logger->Info("Hook UpdatePads terpasang");
+#endif
+    logger->Info("FireJoystick selesai dimuat");
 }
