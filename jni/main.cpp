@@ -10,20 +10,27 @@
 #include <stdint.h>
 #include <time.h>
 #include <math.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <dlfcn.h>
 
 #ifndef FJ_STAGE
 #define FJ_STAGE 9
 #endif
 
-MYMODCFG(net.user.firejoystick, FireJoystick, 2.0, YourName)
+MYMODCFG(net.user.firejoystick, FireJoystick, 2.1, YourName)
 
 // ---- offset di TheCamera (dari log diagnostik kamu) ----
 static const int BETA_OFFS[]  = { 0x1ec, 0x204, 0x36c };   // sudut horizontal
 static const int ALPHA_OFFS[] = { 0x1e8, 0x1f4 };          // sudut vertikal
 #define ALPHA_MIN (-1.0f)
 #define ALPHA_MAX ( 1.2f)
-// ---- offset di CPed (BELUM terverifikasi; dicek aman saat runtime) ----
-#define PED_ACTIVE_WEAPON_SLOT_OFF 0x718
+// ---- offset di CPed (diturunkan dari disassembly libGTASA kamu) ----
+#define PED_ACTIVE_WEAPON_SLOT_OFF 0x71C   // dari CPed::SetCurrentWeapon(int)
+#define PED_WEAPONS_OFF            0x5A4   // m_aWeapons[], tiap elemen 0x1C byte, tipe di +0
+#define WEAPON_STRIDE              0x1C
 
 struct FJConfig {
     float cx = 2175.0f, cy = 755.0f, radius = 190.0f;  // area tombol tembak (pixel)
@@ -82,10 +89,10 @@ static void LoadConfig(const char* path)
     fclose(f);
 }
 
-static void LogStart(long t, float x, float y, int slot)
+static void LogStart(long t, float x, float y, int slot, int type)
 {
     if (!g_log || g_lines > 300) return;
-    fprintf(g_log, "mulai t=%ld pos=(%.0f,%.0f) slot=%d\n", t, x, y, slot);
+    fprintf(g_log, "mulai t=%ld pos=(%.0f,%.0f) slot=%d type=%d\n", t, x, y, slot, type);
     fflush(g_log); g_lines++;
 }
 static void LogMelee(long t, int slot)
@@ -101,6 +108,15 @@ static int CurrentSlot()
     uint8_t* ped = (uint8_t*)FindPlayerPed(-1);
     if (!ped) return -2;
     return ped[PED_ACTIVE_WEAPON_SLOT_OFF];
+}
+static int CurrentType()
+{
+    if (!FindPlayerPed) return -1;
+    uint8_t* ped = (uint8_t*)FindPlayerPed(-1);
+    if (!ped) return -2;
+    int slot = ped[PED_ACTIVE_WEAPON_SLOT_OFF];
+    if (slot > 12) return -3;
+    return *(int*)(ped + PED_WEAPONS_OFF + slot * WEAPON_STRIDE);
 }
 // true = senjata melee (kontrol dimatikan). Jika offset tidak masuk akal: jangan blokir.
 static bool IsMelee()
@@ -128,6 +144,57 @@ static void AddAngle(const int* offs, int n, float d, bool wrap, float lo, float
     }
 }
 
+
+// ---------- pencatat crash (menulis alamat crash ke FJ_log.txt) ----------
+static volatile int g_crumb = 0;
+static int g_crashFd = -1;
+static uintptr_t g_baseGTA = 0, g_baseSamp = 0, g_baseSelf = 0;
+static struct sigaction g_oldSegv, g_oldBus, g_oldAbrt, g_oldIll;
+
+static void WStr(const char* t) { if (g_crashFd >= 0) { ssize_t r = write(g_crashFd, t, strlen(t)); (void)r; } }
+static void WHex(const char* tag, uintptr_t v)
+{
+    if (g_crashFd < 0) return;
+    char b[64]; int n = 0;
+    for (const char* t = tag; *t && n < 24; t++) b[n++] = *t;
+    b[n++] = '0'; b[n++] = 'x';
+    for (int sh = 28; sh >= 0; sh -= 4) b[n++] = "0123456789abcdef"[(v >> sh) & 0xF];
+    b[n++] = '\n';
+    ssize_t r = write(g_crashFd, b, n); (void)r;
+}
+static void CrashHandler(int sig, siginfo_t* si, void* ctx)
+{
+    WStr("=== CRASH ===\n");
+    WHex("sig=", (uintptr_t)sig);
+    WHex("fault=", (uintptr_t)si->si_addr);
+#if defined(__arm__)
+    ucontext_t* uc = (ucontext_t*)ctx;
+    WHex("pc=", (uintptr_t)uc->uc_mcontext.arm_pc);
+    WHex("lr=", (uintptr_t)uc->uc_mcontext.arm_lr);
+#else
+    (void)ctx;
+#endif
+    WHex("crumb=", (uintptr_t)g_crumb);
+    WHex("baseGTASA=", g_baseGTA);
+    WHex("baseSamp=", g_baseSamp);
+    WHex("baseSelf=", g_baseSelf);
+    struct sigaction* old = (sig == SIGSEGV) ? &g_oldSegv : (sig == SIGBUS) ? &g_oldBus
+                          : (sig == SIGILL) ? &g_oldIll : &g_oldAbrt;
+    sigaction(sig, old, nullptr);   // kembalikan handler asli lalu biarkan crash berjalan normal
+}
+static void InstallCrashHandler(const char* path)
+{
+    g_crashFd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0644);
+    Dl_info di;
+    if (dladdr((void*)&CrashHandler, &di)) g_baseSelf = (uintptr_t)di.dli_fbase;
+    struct sigaction sa; memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = CrashHandler; sa.sa_flags = SA_SIGINFO; sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &g_oldSegv);
+    sigaction(SIGBUS,  &sa, &g_oldBus);
+    sigaction(SIGILL,  &sa, &g_oldIll);
+    sigaction(SIGABRT, &sa, &g_oldAbrt);
+}
+
 static int  g_downFrames[10];
 static int  g_id = -1;
 static float g_px = 0, g_py = 0;
@@ -135,6 +202,7 @@ static long g_lastMs = 0;
 
 static void Tick()
 {
+    g_crumb = 1;
     long now = NowMs();
     float dt = g_lastMs ? (now - g_lastMs) / 1000.0f : 0.016f;
     g_lastMs = now;
@@ -150,6 +218,7 @@ static void Tick()
         else { g_downFrames[i] = 0; if (g_id == i) g_id = -1; }
     }
 
+    g_crumb = 2;
     // mulai geseran: sentuhan baru yang jatuh di dalam area tombol tembak
     if (g_id < 0) {
         for (int i = 0; i < maxT; i++) {
@@ -159,7 +228,7 @@ static void Tick()
             if (dx*dx + dy*dy > C.radius * C.radius) continue;
             if (IsMelee()) { LogMelee(now, CurrentSlot()); continue; }
             g_id = i; g_px = x; g_py = y;
-            LogStart(now, x, y, CurrentSlot());
+            LogStart(now, x, y, CurrentSlot(), CurrentType());
             break;
         }
     }
@@ -167,6 +236,7 @@ static void Tick()
 
     if (IsMelee()) { g_id = -1; return; }   // ganti ke melee saat menggeser -> berhenti
 
+    g_crumb = 4;
     float ax = (cachedPos[g_id*2]   - g_px) / C.maxdrag;
     float ay = (cachedPos[g_id*2+1] - g_py) / C.maxdrag;
     float len = sqrtf(ax*ax + ay*ay);
@@ -183,8 +253,11 @@ static void Tick()
 void (*UpdatePads_orig)();
 void UpdatePads_hook()
 {
+    g_crumb = 10;
     UpdatePads_orig();
+    g_crumb = 11;
     Tick();
+    g_crumb = 12;
 }
 
 extern "C" void OnModLoad()
@@ -213,6 +286,11 @@ extern "C" void OnModLoad()
     g_log = fopen(path, "a");
     if (g_log) { fprintf(g_log, "=== FireJoystick v2 stage=%d ===\n", FJ_STAGE); fflush(g_log); }
 
+    g_baseGTA  = (uintptr_t)aml->GetLib("libGTASA.so");
+    g_baseSamp = (uintptr_t)aml->GetLib("libsamp.so");
+    InstallCrashHandler(path);
+    if (g_log) { fprintf(g_log, "base GTASA=0x%x samp=0x%x\n", (unsigned)g_baseGTA, (unsigned)g_baseSamp); fflush(g_log); }
+
     aml->Hook(upd, (void*)UpdatePads_hook, (void**)&UpdatePads_orig);
-    logger->Info("FireJoystick v2 aktif");
+    logger->Info("FireJoystick v2.1 aktif");
 }
