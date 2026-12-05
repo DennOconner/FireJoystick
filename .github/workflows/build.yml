@@ -7,6 +7,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Cek main.cpp tidak terpotong
+        run: |
+          wc -l -c jni/main.cpp
+          tail -3 jni/main.cpp
+          grep -q "FJ_END_OF_FILE" jni/main.cpp || { echo "ERROR: main.cpp TERPOTONG (penanda akhir file tidak ada). Unggah ulang file, jangan salin-tempel."; exit 1; }
       - name: Ambil header AML
         run: |
           git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git aml_src
@@ -25,3 +30,4 @@ jobs:
         with:
           name: FireJoystick-stages
           path: out/
+          
