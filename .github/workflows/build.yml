@@ -15,7 +15,7 @@ jobs:
       - name: Build 4 tahap
         run: |
           mkdir -p out
-          for s in 0 1 2 3; do
+          for s in 4; do
             rm -rf obj libs
             $ANDROID_NDK_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk APP_ABI=armeabi-v7a APP_PLATFORM=android-21 APP_STL=c++_static FJ_STAGE=$s -j4
             cp libs/armeabi-v7a/libFireJoystick_s$s.so out/
