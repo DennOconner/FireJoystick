@@ -22,7 +22,7 @@
 #define FJ_STAGE 9
 #endif
 
-MYMODCFG(net.user.firejoystick, FireJoystick, 3.0, YourName)
+MYMODCFG(net.user.firejoystick, FireJoystick, 3.1, YourName)
 
 // ---- offset di TheCamera (dari log diagnostik kamu) ----
 static const int BETA_OFFS[]  = { 0x1ec, 0x204, 0x36c };   // sudut horizontal
@@ -41,6 +41,8 @@ struct FJConfig {
     float speed_x = 5.5f, speed_y = 3.5f;              // radian per detik
     int   invert_x = 0, invert_y = 0;
     int   melee_check = 1;
+    int   mode = 2;            // 2 = suntik "delta sentuhan" (disarankan), 1 = offset sudut kumulatif
+    float delta_px = 14.0f;    // mode 2: piksel per frame saat geseran penuh
     float hold_sec = 3.0f;     // setelah jempol dilepas, putaran ditahan sekian detik
     float fade_sec = 1.5f;     // lalu dikembalikan pelan-pelan dalam sekian detik (0 = tahan terus)
     int   inject = 1;          // 0 = jangan tulis sudut kamera (untuk mode scan)
@@ -53,6 +55,7 @@ typedef void* (*FindPlayerPed_t)(int);
 static IsTouchDown_t   IsTouchDown   = nullptr;
 static FindPlayerPed_t FindPlayerPed = nullptr;
 static float*   cachedPos   = nullptr;
+static float*   cachedDelta = nullptr;
 static int*     pMaxTouches = nullptr;
 static uint8_t* TheCamera   = nullptr;
 
@@ -72,7 +75,7 @@ static void LoadConfig(const char* path)
         f = fopen(path, "w");
         if (f) {
             fprintf(f, "cx=%.0f\ncy=%.0f\nradius=%.0f\nmaxdrag=%.0f\ndeadzone=%.2f\n"
-                       "speed_x=%.2f\nspeed_y=%.2f\ninvert_x=0\ninvert_y=0\nmelee_check=1\nhold_fire=1\n",
+                       "speed_x=%.2f\nspeed_y=%.2f\ninvert_x=0\ninvert_y=0\nmelee_check=1\nhold_fire=1\nscan=0\ninject=1\nmode=2\ndelta_px=14\n",
                     C.cx, C.cy, C.radius, C.maxdrag, C.deadzone, C.speed_x, C.speed_y);
             fclose(f);
         }
@@ -94,6 +97,8 @@ static void LoadConfig(const char* path)
         else if (!strcmp(k, "melee_check")) C.melee_check = (int)v;
         else if (!strcmp(k, "hold_fire")) C.hold_fire = (int)v;
         else if (!strcmp(k, "inject")) C.inject = (int)v;
+        else if (!strcmp(k, "mode")) C.mode = (int)v;
+        else if (!strcmp(k, "delta_px")) C.delta_px = v;
         else if (!strcmp(k, "hold_sec")) C.hold_sec = v;
         else if (!strcmp(k, "fade_sec")) C.fade_sec = v;
         else if (!strcmp(k, "scan")) C.scan = (int)v;
@@ -217,6 +222,7 @@ static void InstallCrashHandler(const char* path)
     sigaction(SIGABRT, &sa, &g_oldAbrt);
 }
 
+static float g_ax = 0.0f, g_ay = 0.0f;   // deflection geseran (-1..1) untuk suntikan delta
 static int  g_downFrames[10];
 static int  g_id = -1;
 static float g_px = 0, g_py = 0;          // titik awal sentuhan (pusat joystick)
@@ -365,6 +371,7 @@ static void ApplyOffsets()
 static void Tick()
 {
     g_crumb = 1;
+    g_ax = g_ay = 0.0f;
     long now = NowMs();
     float dt = g_lastMs ? (now - g_lastMs) / 1000.0f : 0.016f;
     g_lastMs = now;
@@ -409,15 +416,18 @@ static void Tick()
     float len = sqrtf(ax*ax + ay*ay);
     if (len > 1.0f) { ax /= len; ay /= len; len = 1.0f; }
     if (++g_dragFrames % 20 == 0)
-        LogLine("geser real=(%.0f,%.0f) off=(%.0f,%.0f) len=%.2f forced=%d beta=%.3f alpha=%.3f\n",
-                g_realX, g_realY, g_realX - g_px, g_realY - g_py, len, g_forced,
-                *(float*)(TheCamera + 0x1ec), *(float*)(TheCamera + 0x1e8));
+        LogLine("geser real=(%.0f,%.0f) off=(%.0f,%.0f) len=%.2f forced=%d mode=%d beta=%.3f alpha=%.3f in270=%.4f in26c=%.4f delta=(%.2f,%.2f)\n",
+                g_realX, g_realY, g_realX - g_px, g_realY - g_py, len, g_forced, C.mode,
+                *(float*)(TheCamera + 0x1ec), *(float*)(TheCamera + 0x1e8),
+                *(float*)(TheCamera + 0x270), *(float*)(TheCamera + 0x26c),
+                cachedDelta ? cachedDelta[g_id*2] : -999.0f, cachedDelta ? cachedDelta[g_id*2+1] : -999.0f);
     if (len < C.deadzone) return;
+    g_ax = ax; g_ay = ay;
 
     // geser kanan -> pandangan ke kanan (sudut horizontal berkurang)
     float dBeta  = -ax * C.speed_x * dt * (C.invert_x ? -1.0f : 1.0f);
     float dAlpha = -ay * C.speed_y * dt * (C.invert_y ? -1.0f : 1.0f);
-    if (C.inject) {
+    if (C.inject && C.mode == 1) {
         g_offB += dBeta;
         if (g_offB > 3.1415927f) g_offB -= 6.2831853f;
         else if (g_offB < -3.1415927f) g_offB += 6.2831853f;
@@ -428,12 +438,25 @@ static void Tick()
 }
 
 
+
+// ---- mode 2: suntik "delta sentuhan" untuk sentuhan tombol tembak ----
+// Client menjadikan gerakan jempol di tombol tembak sebagai kecepatan putar kamera.
+// Dengan mengisi delta tiap frame sesuai posisi geseran, kamera berputar terus.
+static void InjectDelta()
+{
+    if (!C.inject || C.mode != 2 || !cachedDelta || g_id < 0) return;
+    if (g_ax == 0.0f && g_ay == 0.0f) return;
+    cachedDelta[g_id*2]   = g_ax * C.delta_px * (C.invert_x ? -1.0f : 1.0f);
+    cachedDelta[g_id*2+1] = g_ay * C.delta_px * (C.invert_y ? -1.0f : 1.0f);
+}
+
 // ---- CPad::GetWeapon(CPed*, bool): "apakah tombol tembak ditekan?"
 // Selama jempol masih menahan geseran dari tombol tembak, selalu jawab "ya".
 uint32_t (*GetWeapon_orig)(void*, void*, uint32_t);
 uint32_t GetWeapon_hook(void* self, void* ped, uint32_t b)
 {
     uint32_t r = GetWeapon_orig(self, ped, b);
+    InjectDelta();
     if (g_id >= 0 && C.hold_fire) {
         void* pl = FindPlayerPed ? FindPlayerPed(-1) : nullptr;
         if (!pl || ped == pl) { g_forced++; return 1; }
@@ -448,7 +471,8 @@ void UpdatePads_hook()
     UpdatePads_orig();
     g_crumb = 11;
     Tick();
-    if (C.inject) ApplyOffsets();
+    InjectDelta();
+    if (C.inject && C.mode == 1) ApplyOffsets();
     g_crumb = 12;
 }
 
@@ -462,6 +486,7 @@ extern "C" void OnModLoad()
     FindPlayerPed = (FindPlayerPed_t)aml->GetSym(h, "_Z13FindPlayerPedi");
     cachedPos     = (float*)aml->GetSym(h, "_ZN15CTouchInterface14m_vecCachedPosE");
     pMaxTouches   = (int*)aml->GetSym(h, "_ZN15CTouchInterface13m_nMaxTouchesE");
+    cachedDelta   = (float*)aml->GetSym(h, "_ZN15CTouchInterface16m_vecCachedDeltaE");
     TheCamera     = (uint8_t*)aml->GetSym(h, "TheCamera");
     void* upd     = (void*)aml->GetSym(h, "_ZN4CPad10UpdatePadsEv");
     if (!IsTouchDown || !cachedPos || !TheCamera || !upd) { logger->Error("Simbol tidak lengkap"); return; }
@@ -472,20 +497,17 @@ extern "C" void OnModLoad()
     snprintf(g_dir, sizeof(g_dir), "/storage/emulated/0/Android/data/%s/files", pkg);
 
     char path[320];
-    snprintf(path, sizeof(path), "%s/FireJoystick.ini", g_dir);
+    snprintf(path, sizeof(path), "%s/FireJoystick3.ini", g_dir);
     LoadConfig(path);
     snprintf(path, sizeof(path), "%s/FJ_log.txt", g_dir);
     g_log = fopen(path, "a");
-    if (g_log) { fprintf(g_log, "=== FireJoystick v2 stage=%d ===\n", FJ_STAGE); fflush(g_log); }
+    if (g_log) {
+        fprintf(g_log, "=== FireJoystick v3.1 stage=%d mode=%d inject=%d scan=%d delta=%p ===\n", FJ_STAGE, C.mode, C.inject, C.scan, (void*)cachedDelta);
+        if (C.scan && !C.inject) fprintf(g_log, "PERINGATAN: scan=1 dan inject=0 -> kamera TIDAK akan digerakkan mod\n");
+        fflush(g_log);
+    }
 
     g_baseGTA  = (uintptr_t)aml->GetLib("libGTASA.so");
     g_baseSamp = (uintptr_t)aml->GetLib("libsamp.so");
     InstallCrashHandler(path);
-    if (g_log) { fprintf(g_log, "base GTASA=0x%x samp=0x%x\n", (unsigned)g_baseGTA, (unsigned)g_baseSamp); fflush(g_log); }
-
-    void* gw = (void*)aml->GetSym(h, "_ZN4CPad9GetWeaponEP4CPedb");
-    aml->Hook(upd, (void*)UpdatePads_hook, (void**)&UpdatePads_orig);
-    if (gw) aml->Hook(gw, (void*)GetWeapon_hook, (void**)&GetWeapon_orig);
-    else if (g_log) { fprintf(g_log, "CPad::GetWeapon tidak ditemukan\n"); fflush(g_log); }
-    logger->Info("FireJoystick v2.1 aktif");
-}
+    
