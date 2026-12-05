@@ -39,6 +39,7 @@ struct FJConfig {
     float speed_x = 2.6f, speed_y = 1.6f;              // radian per detik
     int   invert_x = 0, invert_y = 0;
     int   melee_check = 1;
+    int   hold_fire = 1;       // 1 = tembakan tetap jalan walau jempol keluar dari tombol
 } C;
 
 typedef bool  (*IsTouchDown_t)(int);
@@ -65,7 +66,7 @@ static void LoadConfig(const char* path)
         f = fopen(path, "w");
         if (f) {
             fprintf(f, "cx=%.0f\ncy=%.0f\nradius=%.0f\nmaxdrag=%.0f\ndeadzone=%.2f\n"
-                       "speed_x=%.2f\nspeed_y=%.2f\ninvert_x=0\ninvert_y=0\nmelee_check=1\n",
+                       "speed_x=%.2f\nspeed_y=%.2f\ninvert_x=0\ninvert_y=0\nmelee_check=1\nhold_fire=1\n",
                     C.cx, C.cy, C.radius, C.maxdrag, C.deadzone, C.speed_x, C.speed_y);
             fclose(f);
         }
@@ -85,6 +86,7 @@ static void LoadConfig(const char* path)
         else if (!strcmp(k, "invert_x")) C.invert_x = (int)v;
         else if (!strcmp(k, "invert_y")) C.invert_y = (int)v;
         else if (!strcmp(k, "melee_check")) C.melee_check = (int)v;
+        else if (!strcmp(k, "hold_fire")) C.hold_fire = (int)v;
     }
     fclose(f);
 }
@@ -122,9 +124,11 @@ static int CurrentType()
 static bool IsMelee()
 {
     if (!C.melee_check) return false;
-    int s = CurrentSlot();
-    if (s < 0 || s > 12) return false;
-    return s <= 1;
+    int slot = CurrentSlot();
+    if (slot < 0 || slot > 12) return false;   // offset tidak valid: jangan blokir
+    if (slot <= 1) return true;                // 0 = tangan kosong/knuckle, 1 = melee
+    int type = CurrentType();
+    return (type >= 0 && type <= 9);           // 0..9 = tinju sampai gergaji mesin
 }
 
 static void AddAngle(const int* offs, int n, float d, bool wrap, float lo, float hi)
@@ -197,7 +201,9 @@ static void InstallCrashHandler(const char* path)
 
 static int  g_downFrames[10];
 static int  g_id = -1;
-static float g_px = 0, g_py = 0;
+static float g_px = 0, g_py = 0;          // titik awal sentuhan (pusat joystick)
+static float g_realX = 0, g_realY = 0;    // posisi jempol sebenarnya
+static float g_ovX = -1e9f, g_ovY = -1e9f; // posisi palsu yang terakhir kita tulis ke game
 static long g_lastMs = 0;
 
 static void Tick()
@@ -228,6 +234,7 @@ static void Tick()
             if (dx*dx + dy*dy > C.radius * C.radius) continue;
             if (IsMelee()) { LogMelee(now, CurrentSlot()); continue; }
             g_id = i; g_px = x; g_py = y;
+            g_realX = x; g_realY = y; g_ovX = x; g_ovY = y;
             LogStart(now, x, y, CurrentSlot(), CurrentType());
             break;
         }
@@ -237,15 +244,25 @@ static void Tick()
     if (IsMelee()) { g_id = -1; return; }   // ganti ke melee saat menggeser -> berhenti
 
     g_crumb = 4;
-    float ax = (cachedPos[g_id*2]   - g_px) / C.maxdrag;
-    float ay = (cachedPos[g_id*2+1] - g_py) / C.maxdrag;
+    // posisi baru dari input? (beda dengan yang terakhir kita tulis) -> itu jempol asli
+    float rx = cachedPos[g_id*2], ry = cachedPos[g_id*2+1];
+    if (rx != g_ovX || ry != g_ovY) { g_realX = rx; g_realY = ry; }
+    if (C.hold_fire) {
+        // game melihat jempol tetap di titik awal -> tombol tembak tidak terlepas
+        cachedPos[g_id*2]   = g_px;
+        cachedPos[g_id*2+1] = g_py;
+        g_ovX = g_px; g_ovY = g_py;
+    }
+
+    float ax = (g_realX - g_px) / C.maxdrag;
+    float ay = (g_realY - g_py) / C.maxdrag;
     float len = sqrtf(ax*ax + ay*ay);
     if (len > 1.0f) { ax /= len; ay /= len; len = 1.0f; }
     if (len < C.deadzone) return;
 
     // geser kanan -> pandangan ke kanan (sudut horizontal berkurang)
     float dBeta  = -ax * C.speed_x * dt * (C.invert_x ? -1.0f : 1.0f);
-    float dAlpha =  ay * C.speed_y * dt * (C.invert_y ? -1.0f : 1.0f);
+    float dAlpha = -ay * C.speed_y * dt * (C.invert_y ? -1.0f : 1.0f);
     AddAngle(BETA_OFFS,  3, dBeta,  true,  0, 0);
     AddAngle(ALPHA_OFFS, 2, dAlpha, false, ALPHA_MIN, ALPHA_MAX);
 }
