@@ -11,6 +11,7 @@
 #include <time.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <signal.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -21,7 +22,7 @@
 #define FJ_STAGE 9
 #endif
 
-MYMODCFG(net.user.firejoystick, FireJoystick, 2.4, YourName)
+MYMODCFG(net.user.firejoystick, FireJoystick, 2.5, YourName)
 
 // ---- offset di TheCamera (dari log diagnostik kamu) ----
 static const int BETA_OFFS[]  = { 0x1ec, 0x204, 0x36c };   // sudut horizontal
@@ -40,6 +41,8 @@ struct FJConfig {
     float speed_x = 5.5f, speed_y = 3.5f;              // radian per detik
     int   invert_x = 0, invert_y = 0;
     int   melee_check = 1;
+    int   inject = 1;          // 0 = jangan tulis sudut kamera (untuk mode scan)
+    int   scan = 0;            // 1 = catat field kamera yang berubah saat menggeser
     int   hold_fire = 1;       // 1 = tembakan tetap jalan walau jempol keluar dari tombol
 } C;
 
@@ -88,6 +91,8 @@ static void LoadConfig(const char* path)
         else if (!strcmp(k, "invert_y")) C.invert_y = (int)v;
         else if (!strcmp(k, "melee_check")) C.melee_check = (int)v;
         else if (!strcmp(k, "hold_fire")) C.hold_fire = (int)v;
+        else if (!strcmp(k, "inject")) C.inject = (int)v;
+        else if (!strcmp(k, "scan")) C.scan = (int)v;
     }
     fclose(f);
 }
@@ -216,6 +221,54 @@ static float g_ovX = -1e9f, g_ovY = -1e9f; // posisi palsu yang terakhir kita tu
 static long g_lastMs = 0;
 static int  g_dragFrames = 0, g_forced = 0;
 
+
+// ---------- mode scan: cari field kamera yang berubah (jalankan dengan inject=0) ----------
+#define CAM_WORDS (0xD00 / 4)
+static float g_scanPrev[CAM_WORDS];
+static int   g_scanCnt[CAM_WORDS];
+static float g_scanSum[CAM_WORDS];
+static bool  g_scanHave = false;
+static int   g_scanFrames = 0;
+
+static int cmpScan(const void* a, const void* b) { return g_scanCnt[*(const int*)b] - g_scanCnt[*(const int*)a]; }
+
+static void ScanReset()
+{
+    g_scanHave = false; g_scanFrames = 0;
+    memset(g_scanCnt, 0, sizeof(g_scanCnt));
+    memset(g_scanSum, 0, sizeof(g_scanSum));
+}
+static void ScanCam()
+{
+    float* cur = (float*)TheCamera;
+    if (g_scanHave) {
+        for (int i = 0; i < CAM_WORDS; i++) {
+            float v = cur[i], p = g_scanPrev[i];
+            if (!(v > -7.0f && v < 7.0f) || !(p > -7.0f && p < 7.0f)) continue;
+            float d = v - p, ad = fabsf(d);
+            if (ad > 0.0001f && ad < 0.6f) { g_scanCnt[i]++; g_scanSum[i] += d; }
+        }
+    }
+    memcpy(g_scanPrev, cur, sizeof(g_scanPrev));
+    g_scanHave = true;
+    if (++g_scanFrames % 45 != 0) return;
+
+    static int idx[CAM_WORDS];
+    int n = 0;
+    for (int i = 0; i < CAM_WORDS; i++) if (g_scanCnt[i] >= 3) idx[n++] = i;
+    if (n > 0) {
+        qsort(idx, n, sizeof(int), cmpScan);
+        if (n > 14) n = 14;
+        LogLine("scan --- real=(%.0f,%.0f)\n", g_realX, g_realY);
+        for (int k = 0; k < n; k++) {
+            int i = idx[k];
+            LogLine("scan off=0x%03x n=%d val=%.4f dsum=%.4f\n", i * 4, g_scanCnt[i], cur[i], g_scanSum[i]);
+        }
+    }
+    memset(g_scanCnt, 0, sizeof(g_scanCnt));
+    memset(g_scanSum, 0, sizeof(g_scanSum));
+}
+
 static void Tick()
 {
     g_crumb = 1;
@@ -244,7 +297,7 @@ static void Tick()
             if (dx*dx + dy*dy > C.radius * C.radius) continue;
             if (IsMelee()) { LogMelee(now, CurrentSlot()); continue; }
             g_id = i; g_px = x; g_py = y;
-            g_realX = x; g_realY = y; g_ovX = x; g_ovY = y; g_forced = 0; g_dragFrames = 0;
+            g_realX = x; g_realY = y; g_ovX = x; g_ovY = y; g_forced = 0; g_dragFrames = 0; ScanReset();
             LogStart(now, x, y, CurrentSlot(), CurrentType());
             break;
         }
@@ -256,6 +309,7 @@ static void Tick()
     g_crumb = 4;
     g_realX = cachedPos[g_id*2];
     g_realY = cachedPos[g_id*2+1];
+    if (C.scan) ScanCam();
 
     float ax = (g_realX - g_px) / C.maxdrag;
     float ay = (g_realY - g_py) / C.maxdrag;
@@ -270,8 +324,10 @@ static void Tick()
     // geser kanan -> pandangan ke kanan (sudut horizontal berkurang)
     float dBeta  = -ax * C.speed_x * dt * (C.invert_x ? -1.0f : 1.0f);
     float dAlpha = -ay * C.speed_y * dt * (C.invert_y ? -1.0f : 1.0f);
-    AddAngle(BETA_OFFS,  3, dBeta,  true,  0, 0);
-    AddAngle(ALPHA_OFFS, 2, dAlpha, false, ALPHA_MIN, ALPHA_MAX);
+    if (C.inject) {
+        AddAngle(BETA_OFFS,  3, dBeta,  true,  0, 0);
+        AddAngle(ALPHA_OFFS, 2, dAlpha, false, ALPHA_MIN, ALPHA_MAX);
+    }
 }
 
 
