@@ -1,18 +1,19 @@
-// FireJoystick - build DIAGNOSTIK stage 5/6 (tidak mengubah kontrol)
-// Stage 5: hook CPad::LookAround*   Stage 6: hook CPad::AimWeapon*
-// Hook hanya meneruskan nilai asli dan mencatatnya ke FJ_log.txt.
+// FireJoystick - build DIAGNOSTIK stage 7 (tidak mengubah kontrol)
+// Mencatat nilai asli dari semua kandidat jalur kamera/analog ke FJ_log.txt
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include <mod/config.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
+#include <math.h>
 
 #ifndef FJ_STAGE
-#define FJ_STAGE 5
+#define FJ_STAGE 7
 #endif
 
-MYMODCFG(net.user.firejoystick, FireJoystick, 1.2, YourName)
+MYMODCFG(net.user.firejoystick, FireJoystick, 1.3, YourName)
 
 typedef bool (*IsTouchDown_t)(int);
 static IsTouchDown_t IsTouchDown = nullptr;
@@ -20,11 +21,14 @@ static float* cachedPos = nullptr;
 static int*   pMaxTouches = nullptr;
 
 static FILE* g_log = nullptr;
-static int g_lines = 0, g_frame = 0;
-
-// status sentuhan di area kanan layar (kandidat tombol tembak)
+static int g_lines = 0;
 static bool  g_fire = false;
-static float g_fx = 0, g_fy = 0, g_px = 0, g_py = 0;
+static float g_fx = 0, g_fy = 0;
+
+static long NowMs() {
+    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
 
 static void OpenLog()
 {
@@ -38,72 +42,83 @@ static void OpenLog()
     if (g_log) { fprintf(g_log, "=== start stage=%d pkg=%s ===\n", FJ_STAGE, pkg); fflush(g_log); }
 }
 
-static void Logf(const char* name, uint32_t raw, const char* extra)
+static void Log2(const char* name, int id, float a, float b, uint32_t raw)
 {
-    if (!g_log || g_lines > 4000) return;
-    float fv; memcpy(&fv, &raw, 4);
-    fprintf(g_log, "%s raw=0x%08x int=%d float=%.5f %s fire=%d pos=(%.0f,%.0f) off=(%.0f,%.0f)\n",
-            name, raw, (int)raw, fv, extra, g_fire ? 1 : 0, g_fx, g_fy, g_fx - g_px, g_fy - g_py);
+    if (!g_log || g_lines > 5000) return;
+    fprintf(g_log, "%ld %s id=%d out=(%.4f,%.4f) raw=0x%08x fire=%d\n",
+            NowMs(), name, id, a, b, raw, g_fire ? 1 : 0);
     fflush(g_log);
     g_lines++;
 }
+static bool Changed(float* last, float a, float b) {
+    bool c = fabsf(a - last[0]) > 0.0005f || fabsf(b - last[1]) > 0.0005f;
+    last[0] = a; last[1] = b; return c;
+}
 
-// ---- UpdatePads: baca sentuhan lewat fungsi game (aman, hook ini terbukti stabil)
+// ---- UpdatePads: baca sentuhan (hook ini terbukti stabil)
 void (*UpdatePads_orig)();
 void UpdatePads_hook()
 {
     UpdatePads_orig();
     int maxT = pMaxTouches ? *pMaxTouches : 4;
-    if (maxT < 1) maxT = 1;
-    if (maxT > 10) maxT = 10;
+    if (maxT < 1) maxT = 1; if (maxT > 10) maxT = 10;
     bool found = false;
     for (int i = 0; i < maxT; i++) {
         if (!IsTouchDown(i)) continue;
         float x = cachedPos[i*2], y = cachedPos[i*2+1];
-        if (x > 1900.0f) {               // area tombol tembak (kanan layar)
-            if (!g_fire) { g_px = x; g_py = y; }
-            g_fx = x; g_fy = y; found = true;
-        }
+        if (x > 1900.0f) { g_fx = x; g_fy = y; found = true; }
     }
     g_fire = found;
-    g_frame++;
 }
 
-// ---- Getter hooks: nilai dikembalikan APA ADANYA (raw 32 bit di r0)
-#define PASS_LOG(NAME, ORIG, LASTVAR, EXTRA) \
-    static uint32_t LASTVAR = 0xDEADBEEF;
+// ---- CPad::GetRightAnalogue / GetLeftAnalogue (this, CVector2D*)
+static float lastRA[2], lastLA[2];
+uint32_t (*RA_orig)(void*, float*);
+uint32_t RA_hook(void* self, float* out) {
+    uint32_t r = RA_orig(self, out);
+    if (out && (out[0] != 0 || out[1] != 0) && Changed(lastRA, out[0], out[1])) Log2("PadRightAnalogue", -1, out[0], out[1], r);
+    return r;
+}
+uint32_t (*LA_orig)(void*, float*);
+uint32_t LA_hook(void* self, float* out) {
+    uint32_t r = LA_orig(self, out);
+    if (out && (out[0] != 0 || out[1] != 0) && Changed(lastLA, out[0], out[1])) Log2("PadLeftAnalogue", -1, out[0], out[1], r);
+    return r;
+}
 
-static uint32_t lastLR = 0xDEADBEEF, lastUD = 0xDEADBEEF, lastALR = 0xDEADBEEF, lastAUD = 0xDEADBEEF;
+// ---- CPad::GetLookLeft/Right(bool)
+static uint32_t lastLL = 0, lastLRt = 0;
+uint32_t (*LL_orig)(void*, uint32_t);
+uint32_t LL_hook(void* self, uint32_t b) {
+    uint32_t r = LL_orig(self, b);
+    if ((r & 0xff) != lastLL) { lastLL = r & 0xff; if (lastLL) Log2("PadGetLookLeft", (int)b, 0, 0, r); }
+    return r;
+}
+uint32_t (*LRt_orig)(void*, uint32_t);
+uint32_t LRt_hook(void* self, uint32_t b) {
+    uint32_t r = LRt_orig(self, b);
+    if ((r & 0xff) != lastLRt) { lastLRt = r & 0xff; if (lastLRt) Log2("PadGetLookRight", (int)b, 0, 0, r); }
+    return r;
+}
 
-uint32_t (*LookLR_orig)(void*);
-uint32_t LookLR_hook(void* self) {
-    uint32_t r = LookLR_orig(self);
-    if (r != 0 && (r != lastLR || g_frame % 30 == 0)) Logf("LookLR", r, "");
-    lastLR = r; return r;
+// ---- CTouchInterface::GetWidgetValue2(WidgetIDs, float*, float*)  (static)
+static float lastW[128][2];
+uint32_t (*TW2_orig)(int, float*, float*);
+uint32_t TW2_hook(int id, float* x, float* y) {
+    uint32_t r = TW2_orig(id, x, y);
+    if (x && y && (*x != 0 || *y != 0) && id >= 0 && id < 128 && Changed(lastW[id], *x, *y))
+        Log2("TouchGetWidgetValue2", id, *x, *y, r);
+    return r;
 }
-uint32_t (*LookUD_orig)(void*);
-uint32_t LookUD_hook(void* self) {
-    uint32_t r = LookUD_orig(self);
-    if (r != 0 && (r != lastUD || g_frame % 30 == 0)) Logf("LookUD", r, "");
-    lastUD = r; return r;
-}
-uint32_t (*AimLR_orig)(void*, void*, bool*);
-uint32_t AimLR_hook(void* self, void* ped, bool* fl) {
-    uint32_t r = AimLR_orig(self, ped, fl);
-    if (r != 0 && (r != lastALR || g_frame % 30 == 0)) {
-        char e[32]; snprintf(e, sizeof(e), "flag=%d", fl ? (int)*fl : -1);
-        Logf("AimLR", r, e);
-    }
-    lastALR = r; return r;
-}
-uint32_t (*AimUD_orig)(void*, void*, bool*);
-uint32_t AimUD_hook(void* self, void* ped, bool* fl) {
-    uint32_t r = AimUD_orig(self, ped, fl);
-    if (r != 0 && (r != lastAUD || g_frame % 30 == 0)) {
-        char e[32]; snprintf(e, sizeof(e), "flag=%d", fl ? (int)*fl : -1);
-        Logf("AimUD", r, e);
-    }
-    lastAUD = r; return r;
+
+// ---- CWidgetRegionLook::GetWidgetValue2(this, float*, float*)
+static float lastRL[2];
+uint32_t (*RL2_orig)(void*, float*, float*);
+uint32_t RL2_hook(void* self, float* x, float* y) {
+    uint32_t r = RL2_orig(self, x, y);
+    if (x && y && (*x != 0 || *y != 0) && Changed(lastRL, *x, *y))
+        Log2("RegionLookValue2", -1, *x, *y, r);
+    return r;
 }
 
 extern "C" void OnModLoad()
@@ -115,23 +130,24 @@ extern "C" void OnModLoad()
     IsTouchDown = (IsTouchDown_t)aml->GetSym(h, "_ZN15CTouchInterface11IsTouchDownEi");
     cachedPos   = (float*)aml->GetSym(h, "_ZN15CTouchInterface14m_vecCachedPosE");
     pMaxTouches = (int*)aml->GetSym(h, "_ZN15CTouchInterface13m_nMaxTouchesE");
-    void* upd   = (void*)aml->GetSym(h, "_ZN4CPad10UpdatePadsEv");
-    void* lookLR= (void*)aml->GetSym(h, "_ZN4CPad19LookAroundLeftRightEv");
-    void* lookUD= (void*)aml->GetSym(h, "_ZN4CPad16LookAroundUpDownEv");
-    void* aimLR = (void*)aml->GetSym(h, "_ZN4CPad18AimWeaponLeftRightEP4CPedPb");
-    void* aimUD = (void*)aml->GetSym(h, "_ZN4CPad15AimWeaponUpDownEP4CPedPb");
+    void* upd = (void*)aml->GetSym(h, "_ZN4CPad10UpdatePadsEv");
+    void* ra  = (void*)aml->GetSym(h, "_ZN4CPad16GetRightAnalogueEP9CVector2D");
+    void* la  = (void*)aml->GetSym(h, "_ZN4CPad15GetLeftAnalogueEP9CVector2D");
+    void* ll  = (void*)aml->GetSym(h, "_ZN4CPad11GetLookLeftEb");
+    void* lr  = (void*)aml->GetSym(h, "_ZN4CPad12GetLookRightEb");
+    void* tw2 = (void*)aml->GetSym(h, "_ZN15CTouchInterface15GetWidgetValue2ENS_9WidgetIDsEPfS1_");
+    void* rl2 = (void*)aml->GetSym(h, "_ZN17CWidgetRegionLook15GetWidgetValue2EPfS0_");
 
-    if (!IsTouchDown || !cachedPos || !upd || !lookLR || !lookUD || !aimLR || !aimUD) {
+    if (!IsTouchDown || !cachedPos || !upd || !ra || !la || !ll || !lr || !tw2 || !rl2) {
         logger->Error("Simbol tidak lengkap"); return;
     }
     OpenLog();
     aml->Hook(upd, (void*)UpdatePads_hook, (void**)&UpdatePads_orig);
-#if FJ_STAGE == 5
-    aml->Hook(lookLR, (void*)LookLR_hook, (void**)&LookLR_orig);
-    aml->Hook(lookUD, (void*)LookUD_hook, (void**)&LookUD_orig);
-#elif FJ_STAGE == 6
-    aml->Hook(aimLR, (void*)AimLR_hook, (void**)&AimLR_orig);
-    aml->Hook(aimUD, (void*)AimUD_hook, (void**)&AimUD_orig);
-#endif
+    aml->Hook(ra,  (void*)RA_hook,  (void**)&RA_orig);
+    aml->Hook(la,  (void*)LA_hook,  (void**)&LA_orig);
+    aml->Hook(ll,  (void*)LL_hook,  (void**)&LL_orig);
+    aml->Hook(lr,  (void*)LRt_hook, (void**)&LRt_orig);
+    aml->Hook(tw2, (void*)TW2_hook, (void**)&TW2_orig);
+    aml->Hook(rl2, (void*)RL2_hook, (void**)&RL2_orig);
     logger->Info("Diagnostik stage %d aktif", FJ_STAGE);
 }
