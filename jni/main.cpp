@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <time.h>
 #include <math.h>
+#include <stdarg.h>
 #include <signal.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -20,7 +21,7 @@
 #define FJ_STAGE 9
 #endif
 
-MYMODCFG(net.user.firejoystick, FireJoystick, 2.2, YourName)
+MYMODCFG(net.user.firejoystick, FireJoystick, 2.3, YourName)
 
 // ---- offset di TheCamera (dari log diagnostik kamu) ----
 static const int BETA_OFFS[]  = { 0x1ec, 0x204, 0x36c };   // sudut horizontal
@@ -47,6 +48,7 @@ typedef void* (*FindPlayerPed_t)(int);
 static IsTouchDown_t   IsTouchDown   = nullptr;
 static FindPlayerPed_t FindPlayerPed = nullptr;
 static float*   cachedPos   = nullptr;
+static float*   cachedDelta = nullptr;
 static int*     pMaxTouches = nullptr;
 static uint8_t* TheCamera   = nullptr;
 
@@ -91,6 +93,14 @@ static void LoadConfig(const char* path)
     fclose(f);
 }
 
+static void LogLine(const char* fmt, ...)
+{
+    if (!g_log || g_lines > 1500) return;
+    va_list ap; va_start(ap, fmt);
+    vfprintf(g_log, fmt, ap);
+    va_end(ap);
+    fflush(g_log); g_lines++;
+}
 static void LogStart(long t, float x, float y, int slot, int type)
 {
     if (!g_log || g_lines > 300) return;
@@ -205,6 +215,7 @@ static float g_px = 0, g_py = 0;          // titik awal sentuhan (pusat joystick
 static float g_realX = 0, g_realY = 0;    // posisi jempol sebenarnya
 static float g_ovX = -1e9f, g_ovY = -1e9f; // posisi palsu yang terakhir kita tulis ke game
 static long g_lastMs = 0;
+static int  g_attackCalls = 0, g_dragFrames = 0;
 
 static void Tick()
 {
@@ -221,7 +232,7 @@ static void Tick()
 
     for (int i = 0; i < maxT; i++) {
         if (IsTouchDown(i)) g_downFrames[i]++;
-        else { g_downFrames[i] = 0; if (g_id == i) g_id = -1; }
+        else { g_downFrames[i] = 0; if (g_id == i) { LogLine("akhir: sentuhan dilepas (IsTouchDown=false) real=(%.0f,%.0f) frames=%d attackCalls=%d\n", g_realX, g_realY, g_dragFrames, g_attackCalls); g_id = -1; } }
     }
 
     g_crumb = 2;
@@ -234,14 +245,14 @@ static void Tick()
             if (dx*dx + dy*dy > C.radius * C.radius) continue;
             if (IsMelee()) { LogMelee(now, CurrentSlot()); continue; }
             g_id = i; g_px = x; g_py = y;
-            g_realX = x; g_realY = y; g_ovX = x; g_ovY = y;
+            g_realX = x; g_realY = y; g_ovX = x; g_ovY = y; g_attackCalls = 0; g_dragFrames = 0;
             LogStart(now, x, y, CurrentSlot(), CurrentType());
             break;
         }
     }
     if (g_id < 0) return;
 
-    if (IsMelee()) { g_id = -1; return; }   // ganti ke melee saat menggeser -> berhenti
+    if (IsMelee()) { LogLine("akhir: berganti ke melee\n"); g_id = -1; return; }   // ganti ke melee saat menggeser -> berhenti
 
     g_crumb = 4;
     // posisi baru dari input? (beda dengan yang terakhir kita tulis) -> itu jempol asli
@@ -252,6 +263,9 @@ static void Tick()
     float ay = (g_realY - g_py) / C.maxdrag;
     float len = sqrtf(ax*ax + ay*ay);
     if (len > 1.0f) { ax /= len; ay /= len; len = 1.0f; }
+    if (++g_dragFrames % 20 == 0)
+        LogLine("geser real=(%.0f,%.0f) off=(%.0f,%.0f) len=%.2f attackCalls=%d touch=%d\n",
+                g_realX, g_realY, g_realX - g_px, g_realY - g_py, len, g_attackCalls, (int)IsTouchDown(g_id));
     if (len < C.deadzone) return;
 
     // geser kanan -> pandangan ke kanan (sudut horizontal berkurang)
@@ -268,6 +282,7 @@ void AttackUpdate_hook(void* self)
 {
     int id = g_id;
     if (id < 0 || !C.hold_fire || !cachedPos) { AttackUpdate_orig(self); return; }
+    g_attackCalls++;
 
     float rx = cachedPos[id*2], ry = cachedPos[id*2+1];
     if (rx != g_ovX || ry != g_ovY) { g_realX = rx; g_realY = ry; }   // posisi asli terbaru
@@ -275,12 +290,20 @@ void AttackUpdate_hook(void* self)
     cachedPos[id*2+1] = g_py;
     g_ovX = g_px; g_ovY = g_py;
 
+    float sdx = 0, sdy = 0;
+    if (cachedDelta) {            // delta nol -> game tidak mengira ini "swipe"
+        sdx = cachedDelta[id*2]; sdy = cachedDelta[id*2+1];
+        cachedDelta[id*2] = 0; cachedDelta[id*2+1] = 0;
+    }
+
     AttackUpdate_orig(self);
 
-    // kembalikan posisi asli (kalau tidak ada event baru yang menimpanya)
     if (cachedPos[id*2] == g_px && cachedPos[id*2+1] == g_py) {
         cachedPos[id*2]   = g_realX;
         cachedPos[id*2+1] = g_realY;
+    }
+    if (cachedDelta && cachedDelta[id*2] == 0 && cachedDelta[id*2+1] == 0) {
+        cachedDelta[id*2] = sdx; cachedDelta[id*2+1] = sdy;
     }
 }
 
@@ -304,6 +327,7 @@ extern "C" void OnModLoad()
     FindPlayerPed = (FindPlayerPed_t)aml->GetSym(h, "_Z13FindPlayerPedi");
     cachedPos     = (float*)aml->GetSym(h, "_ZN15CTouchInterface14m_vecCachedPosE");
     pMaxTouches   = (int*)aml->GetSym(h, "_ZN15CTouchInterface13m_nMaxTouchesE");
+    cachedDelta   = (float*)aml->GetSym(h, "_ZN15CTouchInterface16m_vecCachedDeltaE");
     TheCamera     = (uint8_t*)aml->GetSym(h, "TheCamera");
     void* upd     = (void*)aml->GetSym(h, "_ZN4CPad10UpdatePadsEv");
     if (!IsTouchDown || !cachedPos || !TheCamera || !upd) { logger->Error("Simbol tidak lengkap"); return; }
