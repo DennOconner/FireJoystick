@@ -25,7 +25,7 @@ static const int ALPHA_OFFS[] = { 0x1e8, 0x1f4 };          // sudut vertikal
 // ---- offset di CPed (BELUM terverifikasi; dicek aman saat runtime) ----
 #define PED_ACTIVE_WEAPON_SLOT_OFF 0x718
 
-struct Config {
+struct FJConfig {
     float cx = 2175.0f, cy = 755.0f, radius = 190.0f;  // area tombol tembak (pixel)
     float maxdrag = 230.0f;                            // jarak geser = putaran penuh
     float deadzone = 0.08f;
