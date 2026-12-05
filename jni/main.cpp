@@ -22,7 +22,7 @@
 #define FJ_STAGE 9
 #endif
 
-MYMODCFG(net.user.firejoystick, FireJoystick, 2.5, YourName)
+MYMODCFG(net.user.firejoystick, FireJoystick, 3.0, YourName)
 
 // ---- offset di TheCamera (dari log diagnostik kamu) ----
 static const int BETA_OFFS[]  = { 0x1ec, 0x204, 0x36c };   // sudut horizontal
@@ -41,6 +41,8 @@ struct FJConfig {
     float speed_x = 5.5f, speed_y = 3.5f;              // radian per detik
     int   invert_x = 0, invert_y = 0;
     int   melee_check = 1;
+    float hold_sec = 3.0f;     // setelah jempol dilepas, putaran ditahan sekian detik
+    float fade_sec = 1.5f;     // lalu dikembalikan pelan-pelan dalam sekian detik (0 = tahan terus)
     int   inject = 1;          // 0 = jangan tulis sudut kamera (untuk mode scan)
     int   scan = 0;            // 1 = catat field kamera yang berubah saat menggeser
     int   hold_fire = 1;       // 1 = tembakan tetap jalan walau jempol keluar dari tombol
@@ -92,6 +94,8 @@ static void LoadConfig(const char* path)
         else if (!strcmp(k, "melee_check")) C.melee_check = (int)v;
         else if (!strcmp(k, "hold_fire")) C.hold_fire = (int)v;
         else if (!strcmp(k, "inject")) C.inject = (int)v;
+        else if (!strcmp(k, "hold_sec")) C.hold_sec = v;
+        else if (!strcmp(k, "fade_sec")) C.fade_sec = v;
         else if (!strcmp(k, "scan")) C.scan = (int)v;
     }
     fclose(f);
@@ -230,11 +234,20 @@ static float g_scanSum[CAM_WORDS];
 static bool  g_scanHave = false;
 static int   g_scanFrames = 0;
 
+#define PED_SCAN_BASE 0x400
+#define PED_WORDS     (0x400 / 4)
+static float g_pedPrev[PED_WORDS];
+static int   g_pedCnt[PED_WORDS];
+static float g_pedSum[PED_WORDS];
+static bool  g_pedHave = false;
+static int cmpPed(const void* a, const void* b) { return g_pedCnt[*(const int*)b] - g_pedCnt[*(const int*)a]; }
+
 static int cmpScan(const void* a, const void* b) { return g_scanCnt[*(const int*)b] - g_scanCnt[*(const int*)a]; }
 
 static void ScanReset()
 {
-    g_scanHave = false; g_scanFrames = 0;
+    g_scanHave = false; g_scanFrames = 0; g_pedHave = false;
+    memset(g_pedCnt, 0, sizeof(g_pedCnt)); memset(g_pedSum, 0, sizeof(g_pedSum));
     memset(g_scanCnt, 0, sizeof(g_scanCnt));
     memset(g_scanSum, 0, sizeof(g_scanSum));
 }
@@ -251,7 +264,37 @@ static void ScanCam()
     }
     memcpy(g_scanPrev, cur, sizeof(g_scanPrev));
     g_scanHave = true;
+
+    uint8_t* ped = FindPlayerPed ? (uint8_t*)FindPlayerPed(-1) : nullptr;
+    float* pf = ped ? (float*)(ped + PED_SCAN_BASE) : nullptr;
+    if (pf) {
+        if (g_pedHave) {
+            for (int i = 0; i < PED_WORDS; i++) {
+                float v = pf[i], p = g_pedPrev[i];
+                if (!(v > -7.0f && v < 7.0f) || !(p > -7.0f && p < 7.0f)) continue;
+                float d = v - p, ad = fabsf(d);
+                if (ad > 0.0001f && ad < 0.6f) { g_pedCnt[i]++; g_pedSum[i] += d; }
+            }
+        }
+        memcpy(g_pedPrev, pf, sizeof(g_pedPrev));
+        g_pedHave = true;
+    }
     if (++g_scanFrames % 45 != 0) return;
+
+    if (pf) {
+        static int pidx[PED_WORDS];
+        int pn = 0;
+        for (int i = 0; i < PED_WORDS; i++) if (g_pedCnt[i] >= 3) pidx[pn++] = i;
+        if (pn > 0) {
+            qsort(pidx, pn, sizeof(int), cmpPed);
+            if (pn > 10) pn = 10;
+            for (int k = 0; k < pn; k++) {
+                int i = pidx[k];
+                LogLine("ped off=0x%03x n=%d val=%.4f dsum=%.4f\n", PED_SCAN_BASE + i * 4, g_pedCnt[i], pf[i], g_pedSum[i]);
+            }
+        }
+        memset(g_pedCnt, 0, sizeof(g_pedCnt)); memset(g_pedSum, 0, sizeof(g_pedSum));
+    }
 
     static int idx[CAM_WORDS];
     int n = 0;
@@ -267,6 +310,56 @@ static void ScanCam()
     }
     memset(g_scanCnt, 0, sizeof(g_scanCnt));
     memset(g_scanSum, 0, sizeof(g_scanSum));
+}
+
+
+// ---------- offset kumulatif: ditambahkan ke sudut kamera di SETIAP frame ----------
+// Client menghitung ulang sudut kamera dari statusnya sendiri tiap frame, jadi
+// tulisan sesaat hilang. Dengan menambah total offset tiap frame, putaran menumpuk.
+static float g_offB = 0.0f, g_offA = 0.0f;
+static long  g_relMs = 0, g_applyMs = 0;
+static float g_lastBase[5], g_lastW[5];
+static bool  g_lw[5];
+
+static void ApplyField(int slot, int off, float O, bool wrap, float lo, float hi)
+{
+    float* p = (float*)(TheCamera + off);
+    float cur = *p;
+    // kalau nilainya masih yang kita tulis kemarin, client tidak menimpanya -> pakai basis lama
+    float base = (g_lw[slot] && cur == g_lastW[slot]) ? g_lastBase[slot] : cur;
+    float v = base + O;
+    if (wrap) {
+        if (v > 3.1415927f) v -= 6.2831853f;
+        else if (v < -3.1415927f) v += 6.2831853f;
+    } else {
+        if (v < lo) v = lo;
+        if (v > hi) v = hi;
+    }
+    *p = v;
+    g_lastBase[slot] = base; g_lastW[slot] = v; g_lw[slot] = (O != 0.0f);
+}
+
+static void ApplyOffsets()
+{
+    long now = NowMs();
+    float dt = g_applyMs ? (now - g_applyMs) / 1000.0f : 0.016f;
+    g_applyMs = now;
+    if (dt < 0.0f || dt > 0.1f) dt = 0.016f;
+
+    if (g_id >= 0) g_relMs = now;
+    else if ((g_offB != 0.0f || g_offA != 0.0f) && C.fade_sec > 0.0f) {
+        float since = (now - g_relMs) / 1000.0f;
+        if (since > C.hold_sec) {
+            float k = expf(-dt / (C.fade_sec / 3.0f));
+            g_offB *= k; g_offA *= k;
+            if (fabsf(g_offB) < 1e-4f) g_offB = 0.0f;
+            if (fabsf(g_offA) < 1e-4f) g_offA = 0.0f;
+        }
+    }
+    if (g_offB == 0.0f && g_offA == 0.0f && !g_lw[0] && !g_lw[3]) return;
+
+    for (int i = 0; i < 3; i++) ApplyField(i,   BETA_OFFS[i],  g_offB, true,  0, 0);
+    for (int i = 0; i < 2; i++) ApplyField(3+i, ALPHA_OFFS[i], g_offA, false, ALPHA_MIN, ALPHA_MAX);
 }
 
 static void Tick()
@@ -325,8 +418,12 @@ static void Tick()
     float dBeta  = -ax * C.speed_x * dt * (C.invert_x ? -1.0f : 1.0f);
     float dAlpha = -ay * C.speed_y * dt * (C.invert_y ? -1.0f : 1.0f);
     if (C.inject) {
-        AddAngle(BETA_OFFS,  3, dBeta,  true,  0, 0);
-        AddAngle(ALPHA_OFFS, 2, dAlpha, false, ALPHA_MIN, ALPHA_MAX);
+        g_offB += dBeta;
+        if (g_offB > 3.1415927f) g_offB -= 6.2831853f;
+        else if (g_offB < -3.1415927f) g_offB += 6.2831853f;
+        g_offA += dAlpha;
+        if (g_offA > 2.0f) g_offA = 2.0f;
+        if (g_offA < -2.0f) g_offA = -2.0f;
     }
 }
 
@@ -351,6 +448,7 @@ void UpdatePads_hook()
     UpdatePads_orig();
     g_crumb = 11;
     Tick();
+    if (C.inject) ApplyOffsets();
     g_crumb = 12;
 }
 
