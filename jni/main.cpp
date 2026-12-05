@@ -20,7 +20,7 @@
 #define FJ_STAGE 9
 #endif
 
-MYMODCFG(net.user.firejoystick, FireJoystick, 2.1, YourName)
+MYMODCFG(net.user.firejoystick, FireJoystick, 2.2, YourName)
 
 // ---- offset di TheCamera (dari log diagnostik kamu) ----
 static const int BETA_OFFS[]  = { 0x1ec, 0x204, 0x36c };   // sudut horizontal
@@ -34,9 +34,9 @@ static const int ALPHA_OFFS[] = { 0x1e8, 0x1f4 };          // sudut vertikal
 
 struct FJConfig {
     float cx = 2175.0f, cy = 755.0f, radius = 190.0f;  // area tombol tembak (pixel)
-    float maxdrag = 230.0f;                            // jarak geser = putaran penuh
+    float maxdrag = 150.0f;                            // jarak geser = putaran penuh
     float deadzone = 0.08f;
-    float speed_x = 2.6f, speed_y = 1.6f;              // radian per detik
+    float speed_x = 5.5f, speed_y = 3.5f;              // radian per detik
     int   invert_x = 0, invert_y = 0;
     int   melee_check = 1;
     int   hold_fire = 1;       // 1 = tembakan tetap jalan walau jempol keluar dari tombol
@@ -247,12 +247,6 @@ static void Tick()
     // posisi baru dari input? (beda dengan yang terakhir kita tulis) -> itu jempol asli
     float rx = cachedPos[g_id*2], ry = cachedPos[g_id*2+1];
     if (rx != g_ovX || ry != g_ovY) { g_realX = rx; g_realY = ry; }
-    if (C.hold_fire) {
-        // game melihat jempol tetap di titik awal -> tombol tembak tidak terlepas
-        cachedPos[g_id*2]   = g_px;
-        cachedPos[g_id*2+1] = g_py;
-        g_ovX = g_px; g_ovY = g_py;
-    }
 
     float ax = (g_realX - g_px) / C.maxdrag;
     float ay = (g_realY - g_py) / C.maxdrag;
@@ -265,6 +259,29 @@ static void Tick()
     float dAlpha = -ay * C.speed_y * dt * (C.invert_y ? -1.0f : 1.0f);
     AddAngle(BETA_OFFS,  3, dBeta,  true,  0, 0);
     AddAngle(ALPHA_OFFS, 2, dAlpha, false, ALPHA_MIN, ALPHA_MAX);
+}
+
+
+// ---- tombol tembak: selama Update() widget ini, jempol "dikunci" di titik awal ----
+void (*AttackUpdate_orig)(void*);
+void AttackUpdate_hook(void* self)
+{
+    int id = g_id;
+    if (id < 0 || !C.hold_fire || !cachedPos) { AttackUpdate_orig(self); return; }
+
+    float rx = cachedPos[id*2], ry = cachedPos[id*2+1];
+    if (rx != g_ovX || ry != g_ovY) { g_realX = rx; g_realY = ry; }   // posisi asli terbaru
+    cachedPos[id*2]   = g_px;
+    cachedPos[id*2+1] = g_py;
+    g_ovX = g_px; g_ovY = g_py;
+
+    AttackUpdate_orig(self);
+
+    // kembalikan posisi asli (kalau tidak ada event baru yang menimpanya)
+    if (cachedPos[id*2] == g_px && cachedPos[id*2+1] == g_py) {
+        cachedPos[id*2]   = g_realX;
+        cachedPos[id*2+1] = g_realY;
+    }
 }
 
 void (*UpdatePads_orig)();
@@ -308,6 +325,9 @@ extern "C" void OnModLoad()
     InstallCrashHandler(path);
     if (g_log) { fprintf(g_log, "base GTASA=0x%x samp=0x%x\n", (unsigned)g_baseGTA, (unsigned)g_baseSamp); fflush(g_log); }
 
+    void* atk = (void*)aml->GetSym(h, "_ZN19CWidgetButtonAttack6UpdateEv");
     aml->Hook(upd, (void*)UpdatePads_hook, (void**)&UpdatePads_orig);
+    if (atk) aml->Hook(atk, (void*)AttackUpdate_hook, (void**)&AttackUpdate_orig);
+    else if (g_log) { fprintf(g_log, "CWidgetButtonAttack::Update tidak ditemukan\n"); fflush(g_log); }
     logger->Info("FireJoystick v2.1 aktif");
 }
