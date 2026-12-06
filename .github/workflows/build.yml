@@ -7,11 +7,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Cek fire_joystick_b.cpp tidak terpotong
+      - name: Cek fire_joystick_c.cpp tidak terpotong
         run: |
-          wc -l -c jni/fire_joystick_b.cpp
-          tail -3 jni/fire_joystick_b.cpp
-          grep -q "FJ_END_OF_FILE" jni/fire_joystick_b.cpp || { echo "ERROR: fire_joystick_b.cpp TERPOTONG (penanda akhir file tidak ada). Unggah ulang file, jangan salin-tempel."; exit 1; }
+          wc -l -c jni/fire_joystick_c.cpp
+          tail -3 jni/fire_joystick_c.cpp
+          grep -q "FJ_END_OF_FILE" jni/fire_joystick_c.cpp || { echo "ERROR: fire_joystick_c.cpp TERPOTONG (penanda akhir file tidak ada). Unggah ulang file, jangan salin-tempel."; exit 1; }
       - name: Ambil header AML
         run: |
           git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git aml_src
@@ -30,3 +30,4 @@ jobs:
         with:
           name: FireJoystick-stages
           path: out/
+          
